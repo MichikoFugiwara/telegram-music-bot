@@ -1,0 +1,10 @@
+# Kurigram = Pyrogram ka actively maintained fork (original Pyrogram
+# 2023 ke baad update nahi hua). Import naam wahi hai: `from pyrogram import ...`
+kurigram==2.2.27
+# Group voice chat streaming ke liye
+py-tgcalls==3.0.1
+# YouTube search + stream URL ke liye (aksar update hota hai, isliye range)
+yt-dlp>=2026.1.1
+
+# AI chat (Gemini + Grok REST API) ke liye
+aiohttp>=3.9

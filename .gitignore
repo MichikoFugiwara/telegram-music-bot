@@ -1,0 +1,6 @@
+.env
+*.session
+__pycache__/
+downloads/
+*.mp3
+*.mp4
