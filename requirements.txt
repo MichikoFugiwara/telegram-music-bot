@@ -1,10 +1,10 @@
-# Kurigram = Pyrogram ka actively maintained fork (original Pyrogram
-# 2023 ke baad update nahi hua). Import naam wahi hai: `from pyrogram import ...`
-kurigram==2.2.27
-# Group voice chat streaming ke liye
-py-tgcalls==3.0.1
-# YouTube search + stream URL ke liye (aksar update hota hai, isliye range)
-yt-dlp>=2026.1.1
-
-# AI chat (Gemini + Grok REST API) ke liye
+# Telegram bot framework (async)
+python-telegram-bot>=21.0,<23.0
+# YouTube search + audio download (aksar update hota hai, isliye range)
+yt-dlp>=2025.1.1
+# ffmpeg binary saath mein aata hai (Render par system ffmpeg nahi chahiye)
+imageio-ffmpeg>=0.5
+# Health server (Render keep-alive)
 aiohttp>=3.9
+# MongoDB user data (optional, MONGO_URI set ho tabhi use hota hai)
+motor>=3.4
