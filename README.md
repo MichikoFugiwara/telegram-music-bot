@@ -20,6 +20,11 @@ Dot commands bhi chalte hain, WhatsApp wale style mein:
 `.play kesariya`, `.menu`, `.alien`, `.ping`, `.alive`
 
 Song YouTube se search hota hai. 15 minute se bada song nahi chalega.
+Bot top 5 results mein se ek-ek karke try karta hai — pehla block/fail
+ho toh agla, aur naam ke variations (`official audio`, `song`) bhi
+try hote hain, isliye zyadaatar song mil jaate hain. YouTube link
+bhejo toh seedha wahi song aayega; link fail ho toh bot uske naam
+se search karke doosra version laane ki koshish karega.
 
 ## Render par deploy (free Web Service)
 
@@ -47,6 +52,7 @@ Song YouTube se search hota hai. 15 minute se bada song nahi chalega.
    | `OWNER_ID` | Tumhari Telegram numeric ID (optional, `/stats` ke liye) |
    | `MONGO_URI` | MongoDB connection string (optional, neeche dekho) |
    | `DATABASE_NAME` | `nina_music_bot` (optional) |
+   | `YOUTUBE_COOKIES_B64` | YouTube cookies base64 mein (optional, neeche dekho) |
 
    `PORT` mat daalo — Render khud deta hai.
 
@@ -97,6 +103,64 @@ Free MongoDB banane ke liye:
 > 🔒 Connection string mein password hota hai — ye sirf Render ke
 > environment mein daalo. Kabhi code, GitHub ya chat mein mat daalo.
 
+
+## YouTube cookies (optional — jab song block ho)
+
+Bina cookies ke bhi zyadaatar song chal jaate hain. Lekin Render
+jaise server IPs se YouTube kabhi-kabhi *"Sign in to confirm you're
+not a bot"* bol kar download block kar deta hai. Aisa baar-baar ho
+toh cookies daalne se madad milti hai.
+
+> ⚠️ **HAMESHA dummy/secondary Google account ki cookies use karo.**
+> Bot ke through use hone se account restrict/ban ho sakta hai —
+> apna main account kabhi mat lagao.
+
+Cookies banane ke steps:
+
+1. Browser mein ek **dummy Google account** se YouTube login karo
+2. Ek cookies-export extension (jaise "Get cookies.txt LOCALLY")
+   se youtube.com ki cookies **Netscape format** mein export karo —
+   `cookies.txt` file milegi
+3. Us file ko **base64** mein badlo — ye sabse safe tareeka hai,
+   kyunki Render env mein multiline paste kabhi-kabhi toot jaata
+   hai, base64 ek hi line mein rehta hai. Online "file to base64"
+   converter use kar sakte ho, ya computer par ye command:
+   ```
+   base64 -w0 cookies.txt
+   ```
+4. Render Dashboard → tumhari service → **Environment** mein naya
+   variable banao:
+   - Key:
+     ```
+     YOUTUBE_COOKIES_B64
+     ```
+   - Value: base64 wali ek-line string paste karo
+5. Save karo, service restart/deploy hogi aur cookies lag jaayengi
+
+Agar base64 nahi karna, toh cookies.txt ka poora content seedha is
+key mein bhi daal sakte ho:
+
+```
+YOUTUBE_COOKIES
+```
+
+Teeno tareekon mein se **ek hi** kaafi hai. Bot pehle
+`YOUTUBE_COOKIES_FILE`, phir `YOUTUBE_COOKIES_B64`, phir
+`YOUTUBE_COOKIES` dekhta hai.
+
+> 💡 Cookies expire/galat ho jaayein toh bhi bot rukega nahi —
+> cookies ke saath sab fail ho toh bot ek baar **bina cookies** ke
+> bhi try karta hai. Phir bhi block ho toh nayi cookies export
+> karke value badal do.
+
+> 🔒 Cookies password jaise hain — sirf Render ke environment mein
+> daalo. Kabhi code, GitHub ya chat mein mat daalo. Cookies kuch
+> hafton mein expire ho sakti hain; phir se block hone lage toh
+> nayi export karke value badal do.
+
+Agar host par cookies file rakh sakte ho toh `YOUTUBE_COOKIES_FILE`
+mein us file ka path bhi de sakte ho (dono mein se ek hi kaafi hai).
+
 ## Local par chalana (test ke liye)
 
 ```bash
@@ -111,9 +175,11 @@ env mein hi rakho.
 ## Notes / limitations
 
 - YouTube download kabhi-kabhi Render jaise server IPs se block ho
-  sakta hai ("Sign in to confirm you're not a bot" type error). Aisa ho
-  toh kuch der baad dobara try karo; ye YouTube ki taraf se hota hai,
-  code ki galti nahi.
+  sakta hai ("Sign in to confirm you're not a bot" type error). Bot
+  pehle doosre results/variations try karta hai; phir bhi sab fail
+  hon toh upar wala cookies wala tareeka dekho, ya kuch der baad
+  dobara try karo. Kuch song age/region restriction ki wajah se
+  bina login ke mil hi nahi sakte.
 - Ek chat mein ek time par ek hi song banta hai (spam aur RAM
   bachane ke liye). Doosra `/play` turant bhejoge toh bot rukne ko kahega.
 - ffmpeg `imageio-ffmpeg` package ke saath aata hai, alag se install

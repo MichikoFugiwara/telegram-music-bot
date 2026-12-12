@@ -16,6 +16,12 @@ Config sirf environment variables se:
 - MONGO_URI     (optional) MongoDB connection string (DB_URI bhi chalega)
 - DATABASE_NAME (optional) default: nina_music_bot
 - PORT          (optional) health server port, default 10000 (Render khud deta hai)
+- YOUTUBE_COOKIES      (optional) Netscape cookies.txt ka content —
+                       sirf Render env mein, kabhi code/GitHub/chat mein nahi
+- YOUTUBE_COOKIES_FILE (optional) cookies.txt file ka path (agar file maujood ho)
+- YOUTUBE_COOKIES_B64  (optional) cookies.txt ka base64 version —
+                       Render env mein multiline paste toot sakta hai,
+                       isliye base64 sabse safe hai
 
 Secrets kabhi code mein mat likho — sirf host (Render) ke env mein daalo.
 """
@@ -23,6 +29,8 @@ Secrets kabhi code mein mat likho — sirf host (Render) ke env mein daalo.
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import html
 import logging
 import os
@@ -81,6 +89,100 @@ PORT = _env_int("PORT", 10000) or 10000
 if not (1 <= PORT <= 65535):
     log.warning("PORT galat hai (%s), 10000 use kar raha hoon.", PORT)
     PORT = 10000
+
+# --------------------------------------------------------------------------
+# YouTube cookies (optional)
+# --------------------------------------------------------------------------
+# Cookies bina bhi zyadaatar song chalte hain, lekin Render jaise server
+# IPs se YouTube kabhi-kabhi "not a bot" bol kar block kar deta hai.
+# Cookies daalne se wo block kam hota hai. HAMESHA dummy/secondary Google
+# account ki cookies use karo — main account ban/restrict ho sakta hai.
+# Content kabhi log nahi hota.
+COOKIEFILE: str | None = None
+_cookie_tmp_path: str | None = None
+_cookies_prepared = False
+
+
+def _decode_cookies_b64(raw: str) -> str:
+    """Base64 cookies decode karo. Galat ho toh khaali string."""
+    cleaned = "".join((raw or "").split())
+    if not cleaned:
+        return ""
+    try:
+        return base64.b64decode(cleaned, validate=True).decode(
+            "utf-8", errors="strict")
+    except (binascii.Error, ValueError, UnicodeDecodeError):
+        log.warning("YOUTUBE_COOKIES_B64 sahi base64 nahi hai, "
+                    "ignore kar raha hoon.")
+        return ""
+
+
+def prepare_cookiefile(cookies_content: str | None = None,
+                       cookies_file: str | None = None,
+                       cookies_b64: str | None = None) -> str | None:
+    """Cookies env se taiyaar karo. Content kabhi log mat karo.
+
+    Order: YOUTUBE_COOKIES_FILE > YOUTUBE_COOKIES_B64 > YOUTUBE_COOKIES.
+    """
+    global COOKIEFILE, _cookie_tmp_path, _cookies_prepared
+    if cookies_content is None:
+        cookies_content = os.getenv("YOUTUBE_COOKIES") or ""
+    if cookies_file is None:
+        cookies_file = (os.getenv("YOUTUBE_COOKIES_FILE") or "").strip()
+    if cookies_b64 is None:
+        cookies_b64 = os.getenv("YOUTUBE_COOKIES_B64") or "" 
+    _cookies_prepared = True
+
+    if cookies_file:
+        if Path(cookies_file).is_file():
+            COOKIEFILE = cookies_file
+            log.info("YouTube cookies file use ho rahi hai (path env se).")
+            return COOKIEFILE
+        log.warning("YOUTUBE_COOKIES_FILE diya hai lekin file nahi mili, "
+                    "bina cookies ke chalega.")
+
+    content = _decode_cookies_b64(cookies_b64).strip() \
+        or cookies_content.strip()
+    if not content:
+        COOKIEFILE = None
+        return None
+    # Kuch jagah multiline paste literal \n ban jaata hai — asli newline karo
+    if "\\n" in content and "\n" not in content:
+        content = content.replace("\\n", "\n")
+    try:
+        fd, path = tempfile.mkstemp(prefix="nina_cookies_", suffix=".txt")
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(content)
+                if not content.endswith("\n"):
+                    fh.write("\n")
+        except Exception:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+        COOKIEFILE = path
+        _cookie_tmp_path = path
+        log.info("YouTube cookies env se load ho gayi (content log nahi hota).")
+        return COOKIEFILE
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Cookies file nahi ban payi (%s), bina cookies chalega.",
+                    type(exc).__name__)
+        COOKIEFILE = None
+        return None
+
+
+def cleanup_cookies() -> None:
+    global COOKIEFILE, _cookie_tmp_path
+    if _cookie_tmp_path:
+        try:
+            os.unlink(_cookie_tmp_path)
+        except OSError:
+            pass
+        _cookie_tmp_path = None
+    COOKIEFILE = None
 
 # --------------------------------------------------------------------------
 # Ben 10 theme
@@ -280,45 +382,282 @@ def ffmpeg_exe() -> str:
         return shutil.which("ffmpeg") or "ffmpeg"
 
 
-def _search_and_download(query: str, tmpdir: str) -> dict:
-    """yt-dlp se search + bestaudio download. Blocking hai — executor mein chalao."""
-    import yt_dlp
+MAX_DOWNLOAD_ATTEMPTS = 6   # kul kitne candidate download try honge
+SEARCH_RESULTS = 5          # har search mein top 5 results
+OVERALL_TIMEOUT = 270       # seconds — isse zyada user ko wait nahi karana
 
-    base_opts = {
+_YT_URL_RE = re.compile(
+    r"(?:https?://)?(?:www\.|m\.|music\.)?"
+    r"(?:youtube\.com/(?:watch\?[^\s]*v=|shorts/|live/|embed/)|youtu\.be/)"
+    r"([A-Za-z0-9_-]{6,})", re.IGNORECASE)
+
+
+def is_youtube_url(text: str) -> bool:
+    return bool(_YT_URL_RE.search((text or "").strip()))
+
+
+def youtube_video_id(text: str) -> str | None:
+    m = _YT_URL_RE.search((text or "").strip())
+    return m.group(1) if m else None
+
+
+def query_variations(query: str) -> list[str]:
+    """Pehle asli query, phir madadgaar variations (duplicate hata kar)."""
+    q = " ".join((query or "").split())
+    out = []
+    for cand in (q, f"{q} official audio", f"{q} song"):
+        if cand and cand.lower() not in [x.lower() for x in out]:
+            out.append(cand)
+    return out
+
+
+def _candidate_from_entry(entry: dict) -> dict | None:
+    if not isinstance(entry, dict):
+        return None
+    vid = entry.get("id") or youtube_video_id(
+        entry.get("webpage_url") or entry.get("url") or "")
+    url = entry.get("webpage_url") or entry.get("url") or ""
+    if vid and ("youtube" not in url):
+        url = f"https://www.youtube.com/watch?v={vid}"
+    if not url:
+        return None
+    thumb = entry.get("thumbnail") or ""
+    if not thumb and entry.get("thumbnails"):
+        thumbs = [t for t in entry["thumbnails"] if t.get("url")]
+        if thumbs:
+            thumb = thumbs[-1]["url"]
+    return {
+        "id": vid or url,
+        "url": url,
+        "title": entry.get("title") or "",
+        "duration": int(entry.get("duration") or 0),
+        "uploader": entry.get("uploader") or entry.get("channel") or "",
+        "thumbnail": thumb,
+        "is_live": bool(entry.get("is_live")),
+    }
+
+
+def filter_candidates(entries, seen_ids: set,
+                      max_seconds: int = MAX_SECONDS) -> list[dict]:
+    """Duration limit + dedupe + live skip. seen_ids update hota hai."""
+    out = []
+    for entry in entries or []:
+        cand = _candidate_from_entry(entry)
+        if cand is None or cand["id"] in seen_ids:
+            continue
+        seen_ids.add(cand["id"])
+        if cand["is_live"]:
+            continue
+        if cand["duration"] and cand["duration"] > max_seconds:
+            continue
+        out.append(cand)
+    return out
+
+
+def _yt_base_opts(use_cookies: bool = True) -> dict:
+    opts = {
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
         "socket_timeout": 30,
+        "retries": 2,
+        "fragment_retries": 2,
     }
-    with yt_dlp.YoutubeDL({**base_opts, "skip_download": True}) as ydl:
-        info = ydl.extract_info(f"ytsearch1:{query}", download=False)
-    entries = (info or {}).get("entries") or []
-    if not entries:
-        raise LookupError("song nahi mila")
-    video = entries[0]
-    duration = video.get("duration") or 0
-    if duration > MAX_SECONDS:
-        raise ValueError("song 15 min se bada hai")
+    if not _cookies_prepared:
+        prepare_cookiefile()
+    if use_cookies and COOKIEFILE:
+        opts["cookiefile"] = COOKIEFILE
+    return opts
 
-    outtmpl = str(Path(tmpdir) / "raw.%(ext)s")
+
+def _search_candidates(query: str, use_cookies: bool = True) -> list[dict]:
+    """Top 5 search results (blocking — executor mein chalao)."""
+    import yt_dlp
+    with yt_dlp.YoutubeDL({**_yt_base_opts(use_cookies),
+                           "skip_download": True,
+                           "extract_flat": "in_playlist"}) as ydl:
+        info = ydl.extract_info(
+            f"ytsearch{SEARCH_RESULTS}:{query}", download=False)
+    return (info or {}).get("entries") or []
+
+
+def _extract_url_info(url: str, use_cookies: bool = True) -> dict:
+    """Direct URL ki jaankari (title/duration) — blocking, executor mein."""
+    import yt_dlp
+    with yt_dlp.YoutubeDL({**_yt_base_opts(use_cookies),
+                           "skip_download": True}) as ydl:
+        info = ydl.extract_info(url, download=False)
+    if info and info.get("entries"):
+        info = next((e for e in info["entries"] if e), info)
+    cand = _candidate_from_entry(info or {})
+    if cand is None:
+        raise LookupError("url se video nahi mila")
+    return cand
+
+
+def _download_candidate(cand: dict, tmpdir: str, attempt: int,
+                        use_cookies: bool = True) -> dict:
+    """Ek candidate download karo (blocking — executor mein chalao)."""
+    import yt_dlp
+    stem = f"raw_{attempt}"
+    outtmpl = str(Path(tmpdir) / f"{stem}.%(ext)s")
     with yt_dlp.YoutubeDL({
-        **base_opts,
+        **_yt_base_opts(use_cookies),
         "format": "bestaudio/best",
         "outtmpl": outtmpl,
     }) as ydl:
-        ydl.download([video["webpage_url"]])
-
-    files = [p for p in Path(tmpdir).glob("raw.*") if p.is_file()]
+        info = ydl.extract_info(cand["url"], download=True)
+    files = [p for p in Path(tmpdir).glob(f"{stem}.*")
+             if p.is_file() and p.suffix != ".part"]
     if not files:
         raise RuntimeError("download file nahi bani")
-    return {
-        "path": str(files[0]),
-        "title": video.get("title") or query,
-        "duration": int(duration),
-        "uploader": video.get("uploader") or video.get("channel") or "",
-        "thumbnail": video.get("thumbnail") or "",
-        "url": video.get("webpage_url") or "",
-    }
+    merged = dict(cand)
+    if isinstance(info, dict):
+        fresh = _candidate_from_entry(info)
+        if fresh:
+            for key in ("title", "duration", "uploader", "thumbnail"):
+                if fresh.get(key):
+                    merged[key] = fresh[key]
+    if merged["duration"] and merged["duration"] > MAX_SECONDS:
+        raise ValueError("song 15 min se bada hai")
+    merged["path"] = str(files[0])
+    return merged
+
+
+def _cleanup_attempt(tmpdir: str, attempt: int) -> None:
+    for p in Path(tmpdir).glob(f"raw_{attempt}.*"):
+        try:
+            p.unlink()
+        except OSError:
+            pass
+
+
+
+async def _safe_edit(msg, text: str) -> None:
+    if msg is None:
+        return
+    try:
+        await msg.edit_text(text)
+    except (BadRequest, TelegramError, AttributeError):
+        pass
+
+
+async def _find_once(query: str, tmpdir: str, status_msg,
+                     deadline: float, use_cookies: bool) -> dict:
+    loop = asyncio.get_running_loop()
+    seen_ids: set = set()
+    attempts = 0
+    saw_too_long = False
+    last_error: Exception | None = None
+
+    async def try_candidates(candidates: list[dict]) -> dict | None:
+        nonlocal attempts, last_error
+        for cand in candidates:
+            if attempts >= MAX_DOWNLOAD_ATTEMPTS:
+                return None
+            remaining = deadline - time.time()
+            if remaining <= 5:
+                return None
+            attempts += 1
+            if attempts > 1:
+                await _safe_edit(
+                    status_msg,
+                    "🔍 Pehla wala nahi chala, doosra try kar raha hoon...")
+            try:
+                return await asyncio.wait_for(
+                    loop.run_in_executor(
+                        None, _download_candidate, cand, tmpdir, attempts,
+                        use_cookies),
+                    timeout=min(150, remaining))
+            except Exception as exc:  # noqa: BLE001 - agla candidate try karo
+                last_error = exc
+                log.info("Candidate fail (%s), agla try: %s",
+                         cand.get("id"), type(exc).__name__)
+                _cleanup_attempt(tmpdir, attempts)
+        return None
+
+    query = query.strip()
+
+    # 1) Direct YouTube URL
+    if is_youtube_url(query):
+        title = ""
+        try:
+            cand = await asyncio.wait_for(
+                loop.run_in_executor(None, _extract_url_info, query,
+                                     use_cookies),
+                timeout=60)
+            title = cand.get("title") or ""
+            if cand["duration"] and cand["duration"] > MAX_SECONDS:
+                raise ValueError("song 15 min se bada hai")
+            seen_ids.add(cand["id"])
+            result = await try_candidates([cand])
+            if result:
+                return result
+        except ValueError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            last_error = exc
+            log.info("URL direct fail (%s), title se search karunga.",
+                     type(exc).__name__)
+        if not title:
+            raise RuntimeError("link wala song download nahi hua") from last_error
+        await _safe_edit(status_msg,
+                         "🔍 Link nahi chala, naam se dhoondh raha hoon...")
+        query = title  # neeche title se search hoga
+
+    # 2) Search variations, har baar top 5, dedupe ke saath
+    for variation in query_variations(query):
+        if attempts >= MAX_DOWNLOAD_ATTEMPTS or time.time() >= deadline - 5:
+            break
+        try:
+            entries = await asyncio.wait_for(
+                loop.run_in_executor(None, _search_candidates, variation,
+                                     use_cookies),
+                timeout=min(60, max(5, deadline - time.time())))
+        except Exception as exc:  # noqa: BLE001
+            last_error = exc
+            log.info("Search fail (%r): %s", variation, type(exc).__name__)
+            continue
+        if any((e or {}).get("duration") and
+               e["duration"] > MAX_SECONDS for e in entries or []):
+            saw_too_long = True
+        candidates = filter_candidates(entries, seen_ids)
+        result = await try_candidates(candidates)
+        if result:
+            return result
+
+    if attempts == 0 and saw_too_long:
+        raise ValueError("song 15 min se bada hai")
+    if attempts == 0:
+        raise LookupError("song nahi mila")
+    raise RuntimeError("sab candidate fail ho gaye") from last_error
+
+
+async def find_and_download(query: str, tmpdir: str, status_msg=None) -> dict:
+    """Song dhoondho aur download karo — ek fail ho toh agla candidate.
+
+    Cookies set hain aur unke saath sab fail ho jaaye (expire/galat
+    cookies), toh ek baar BINA cookies ke bhi try hota hai, taaki
+    kharab cookies poora bot na rok dein.
+
+    LookupError: kuch nahi mila. ValueError: sab 15 min se bade.
+    RuntimeError: sab download fail / time khatm.
+    """
+    deadline = time.time() + OVERALL_TIMEOUT
+    if not _cookies_prepared:
+        prepare_cookiefile()
+    try:
+        return await _find_once(query, tmpdir, status_msg, deadline,
+                                use_cookies=True)
+    except (LookupError, RuntimeError):
+        if not COOKIEFILE or time.time() >= deadline - 10:
+            raise
+        log.info("Cookies ke saath nahi chala, bina cookies retry.")
+        await _safe_edit(
+            status_msg,
+            "🔍 Cookies se nahi chala, bina cookies try kar raha hoon...")
+        return await _find_once(query, tmpdir, status_msg, deadline,
+                                use_cookies=False)
 
 
 async def convert_to_mp3(raw_path: str, out_path: str, bass: bool) -> None:
@@ -380,17 +719,28 @@ async def do_play(update: Update, context: ContextTypes.DEFAULT_TYPE,
     try:
         await react(update, "🎧")
         await context.bot.send_chat_action(chat_id, ChatAction.UPLOAD_AUDIO)
+        status_msg = await msg.reply_text("🔍 Song dhoondh raha hoon...")
         async with _download_sem:
-            loop = asyncio.get_running_loop()
             try:
-                info = await loop.run_in_executor(
-                    None, _search_and_download, query.strip(), tmpdir)
+                info = await find_and_download(
+                    query.strip(), tmpdir, status_msg)
             except LookupError:
-                await msg.reply_text("❌ Song nahi mila.")
+                await _safe_edit(status_msg, "❌ Song nahi mila.")
                 return
             except ValueError:
-                await msg.reply_text("❌ Song 15 min se bada hai.")
+                await _safe_edit(status_msg, "❌ Song 15 min se bada hai.")
                 return
+            except RuntimeError:
+                await _safe_edit(
+                    status_msg,
+                    "❌ Song mil toh gaya lekin download nahi ho paya "
+                    "(YouTube ne block kiya hoga). Thodi der baad dobara "
+                    "try karo, ya doosra naam/link bhejo.")
+                return
+            try:
+                await status_msg.delete()
+            except (BadRequest, TelegramError, AttributeError):
+                pass
 
             title = html.escape(info["title"])
             caption = (
@@ -541,6 +891,7 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def post_init(app: Application) -> None:
+    prepare_cookiefile()
     await start_health_server(app)
     await db.connect()
     log.info("%s start ho gaya 💚", BOT)
@@ -549,6 +900,7 @@ async def post_init(app: Application) -> None:
 async def post_shutdown(app: Application) -> None:
     await stop_health_server(app)
     await db.close()
+    cleanup_cookies()
 
 
 def main() -> None:
