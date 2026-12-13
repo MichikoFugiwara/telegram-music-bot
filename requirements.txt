@@ -1,10 +1,29 @@
-# Telegram bot framework (async)
-python-telegram-bot>=21.0,<23.0
-# YouTube search + audio download (aksar update hota hai, isliye range)
-yt-dlp>=2025.1.1
-# ffmpeg binary saath mein aata hai (Render par system ffmpeg nahi chahiye)
-imageio-ffmpeg>=0.5
-# Health server (Render keep-alive)
-aiohttp>=3.9
-# MongoDB user data (optional, MONGO_URI set ho tabhi use hota hai)
-motor>=3.4
+pyrofork
+gTTS
+aiofiles
+aiohttp
+beautifulsoup4
+dnspython
+ffmpeg-python
+gitpython
+hachoir
+httpx
+motor
+pytz
+pillow==9.5.0
+psutil
+py-tgcalls==0.9.7
+pykeyboard
+kurigram==2.1.35
+python-dotenv
+pyyaml
+requests
+speedtest-cli
+spotipy
+tgcrypto
+telegraph
+unidecode
+youtube-search
+youtube-search-python
+py-yt-search
+yt-dlp
