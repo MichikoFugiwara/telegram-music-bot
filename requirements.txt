@@ -10,7 +10,7 @@ hachoir
 httpx
 motor
 pytz
-pillow==9.5.0
+Pillow>=10.4.0
 psutil
 py-tgcalls==0.9.7
 pykeyboard
