@@ -76,6 +76,8 @@ async def setup_bot_commands():
         LOGGER("ShrutiMusic").error(f"Failed to set bot commands: {str(e)}")
 
 async def init():
+    from ShrutiMusic.core.health import start_health_server
+    asyncio.create_task(start_health_server())
     if (
         not config.STRING1
         and not config.STRING2
@@ -113,10 +115,9 @@ async def init():
     try:
         await Nand.stream_call("https://te.legra.ph/file/29f784eb49d230ab62e9e.mp4")
     except NoActiveGroupCall:
-        LOGGER("ShrutiMusic").error(
-            "Please turn on the videochat of your log group\channel.\n\nStopping Bot..."
+        LOGGER("ShrutiMusic").warning(
+            "Log group videochat is off. Bot will keep running; turn it on for log-group streaming."
         )
-        exit()
     except:
         pass
 
@@ -124,8 +125,6 @@ async def init():
 
     LOGGER("ShrutiMusic").info("Nina Music Bot Started Successfully.")
 
-    from ShrutiMusic.core.health import start_health_server
-    asyncio.create_task(start_health_server())
     await idle()
 
     await app.stop()
